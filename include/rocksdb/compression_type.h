@@ -30,7 +30,8 @@ enum CompressionType : unsigned char {
   kLZ4HCCompression = 0x05,
   kXpressCompression = 0x06,
   kZSTD = 0x07,
-  kLastBuiltinCompression = kZSTD,
+  kZXC = 0x08,
+  kLastBuiltinCompression = kZXC,
 
   // Reserved for future use: up to 0x7F
 
@@ -212,6 +213,8 @@ struct CompressionOptions {
   // RocksDB's default (kDefaultCompressionLevel) maps to zstd's default of 3.
   // (zstd itself treats a `level` of 0 as "use the default", but prefer
   // kDefaultCompressionLevel to request that.)
+  //
+  // For ZXC, `level` ranges from 1 to 7 (clamped); the default maps to 3.
   int level = kDefaultCompressionLevel;
 
   // zlib only: strategy parameter. See https://www.zlib.net/manual.html
@@ -226,6 +229,9 @@ struct CompressionOptions {
   // dictionary generator (see comments for option `use_zstd_dict_trainer` for
   // detail on dictionary generator). If `zstd_max_train_bytes` is zero, the
   // random samples are used directly as the dictionary.
+  //
+  // ZXC dictionaries are limited to 65535 bytes. `zstd_max_train_bytes` and
+  // `use_zstd_dict_trainer` also apply to ZXC's dictionary trainer.
   //
   // When compression dictionary is disabled, we compress and write each block
   // before buffering data for the next one. When compression dictionary is
