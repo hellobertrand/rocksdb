@@ -40,6 +40,10 @@ if(@WITH_ZSTD@)
   find_dependency(zstd)
 endif()
 
+if(@WITH_ZXC@)
+  find_dependency(zxc)
+endif()
+
 if(@WITH_NUMA@)
   find_dependency(NUMA)
 endif()
