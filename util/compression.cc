@@ -1307,9 +1307,18 @@ class BuiltinZSTDCompressorV2 final : public CompressorBase {
 };
 
 #ifdef ZXC
-// kZXC format after the varint32 uncompressed size: nothing if
-// empty, one frameless ZXC block if <= ZXC_BLOCK_SIZE_MAX, else one ZXC frame.
-// No ZXC checksum (not recorded in frameless blocks). Dictionaries are `.zxd`.
+// kZXC format after the varint32 uncompressed size: nothing if empty, one
+// frameless ZXC block if <= kZxcMaxBlockSize, else one ZXC frame of
+// kZxcMaxBlockSize blocks. No ZXC checksum (not recorded in frameless blocks).
+// Dictionaries are `.zxd`. kZxcMaxBlockSize is fixed by the format, not by
+// the library's ZXC_BLOCK_SIZE_MAX.
+constexpr size_t kZxcMaxBlockSize = size_t{2} << 20;
+static_assert(kZxcMaxBlockSize <= ZXC_BLOCK_SIZE_MAX);
+
+bool LooksLikeZxcDict(const Slice& dict) {
+  return dict.size() >= ZXC_DICT_HEADER_SIZE &&
+         DecodeFixed32(dict.data()) == ZXC_DICT_MAGIC;
+}
 
 Status ZxcErrorToStatus(int64_t code, const char* context) {
   assert(code < 0 && code >= std::numeric_limits<int>::min());
@@ -1325,17 +1334,39 @@ int SanitizeZXCCompressionLevel(int level) {
   if (level == CompressionOptions::kDefaultCompressionLevel) {
     return ZXC_LEVEL_DEFAULT;
   }
-  return std::clamp(level, static_cast<int>(ZXC_LEVEL_FASTEST),
-                    static_cast<int>(ZXC_LEVEL_ULTRA));
+  return std::clamp<int>(level, ZXC_LEVEL_FASTEST, ZXC_LEVEL_ULTRA);
 }
 
 size_t ZxcBlockSizeFor(size_t n) {
-  assert(n <= ZXC_BLOCK_SIZE_MAX);
+  assert(n <= kZxcMaxBlockSize);
   size_t bs = ZXC_BLOCK_SIZE_MIN;
   while (bs < n) {
     bs <<= 1;
   }
   return bs;
+}
+
+// Returns a `.zxd` dictionary, with a literal Huffman table trained on the
+// samples against `content`, or empty on failure.
+std::string ZXC_SerializeDictionary(const Slice& content,
+                                    const std::vector<const void*>& sample_ptrs,
+                                    const std::vector<size_t>& sample_lens) {
+  assert(!content.empty() && content.size() <= ZXC_DICT_SIZE_MAX);
+  uint8_t huf[ZXC_HUF_TABLE_SIZE];
+  if (zxc_dict_train_huf(sample_ptrs.data(), sample_lens.data(),
+                         sample_lens.size(), content.data(), content.size(),
+                         huf) != ZXC_OK) {
+    return {};
+  }
+  std::string serialized(zxc_dict_save_bound(content.size()), '\0');
+  int64_t serialized_size = zxc_dict_save(content.data(), content.size(), huf,
+                                          serialized.data(), serialized.size());
+  if (serialized_size <= 0) {
+    return {};
+  }
+  assert(lossless_cast<uint64_t>(serialized_size) <= serialized.size());
+  serialized.resize(static_cast<size_t>(serialized_size));
+  return serialized;
 }
 
 // Returns a `.zxd` dictionary, or empty on failure (no dictionary).
@@ -1367,37 +1398,32 @@ std::string ZXC_BuildDictionary(const std::string& samples,
     if (content_size <= 0) {
       return {};
     }
-    assert(static_cast<uint64_t>(content_size) <= max_content);
+    assert(lossless_cast<uint64_t>(content_size) <= max_content);
     content = Slice(trained.data(), static_cast<size_t>(content_size));
   } else {
-    // Raw content: most recent samples
+    // Raw content: the last sample bytes. All samples train the Huffman table.
     size_t content_size = std::min(samples.size(), max_content);
     content =
         Slice(samples.data() + samples.size() - content_size, content_size);
   }
+  return ZXC_SerializeDictionary(content, sample_ptrs, sample_lens);
+}
 
-  uint8_t huf[ZXC_HUF_TABLE_SIZE];
-  if (zxc_dict_train_huf(sample_ptrs.data(), sample_lens.data(),
-                         sample_lens.size(), content.data(), content.size(),
-                         huf) != ZXC_OK) {
-    return {};
-  }
-  std::string serialized(zxc_dict_save_bound(content.size()), '\0');
-  int64_t serialized_size = zxc_dict_save(content.data(), content.size(), huf,
-                                          serialized.data(), serialized.size());
-  if (serialized_size <= 0) {
-    return {};
-  }
-  assert(static_cast<uint64_t>(serialized_size) <= serialized.size());
-  serialized.resize(static_cast<size_t>(serialized_size));
-  return serialized;
+// Returns a `.zxd` dictionary from raw dictionary bytes (the last
+// ZXC_DICT_SIZE_MAX bytes are kept), or empty on failure.
+std::string ZXC_DictionaryFromRaw(const std::string& raw) {
+  assert(!raw.empty());
+  const size_t content_size = std::min(raw.size(), size_t{ZXC_DICT_SIZE_MAX});
+  Slice content(raw.data() + raw.size() - content_size, content_size);
+  return ZXC_SerializeDictionary(content, {content.data()}, {content.size()});
 }
 #endif  // ZXC
 
 class BuiltinZXCCompressorV2 final : public CompressorBase {
  public:
-  explicit BuiltinZXCCompressorV2(const CompressionOptions& opts,
-                                  std::string&& serialized_dict = {})
+  // A `serialized_dict` that fails to load makes CompressBlock() fail
+  BuiltinZXCCompressorV2(const CompressionOptions& opts,
+                         std::string&& serialized_dict)
       : CompressorBase(opts), serialized_dict_(std::move(serialized_dict)) {
 #ifdef ZXC
     level_ = SanitizeZXCCompressionLevel(opts.level);
@@ -1405,7 +1431,6 @@ class BuiltinZXCCompressorV2 final : public CompressorBase {
       int rc = zxc_dict_load(serialized_dict_.data(), serialized_dict_.size(),
                              &dict_content_, &dict_content_size_, &dict_huf_,
                              /*dict_id_out=*/nullptr);
-      assert(rc == ZXC_OK);
       if (rc != ZXC_OK) {
         dict_content_ = nullptr;
         dict_content_size_ = 0;
@@ -1490,7 +1515,7 @@ class BuiltinZXCCompressorV2 final : public CompressorBase {
       return Status::Corruption("Invalid ZXC compression dictionary");
     }
     const size_t header_size =
-        static_cast<size_t>(alg_output - compressed_output);
+        lossless_cast<size_t>(alg_output - compressed_output);
     if (uncompressed_data.empty()) {
       *compressed_output_size = header_size;
       *out_compression_type = kZXC;
@@ -1512,10 +1537,10 @@ class BuiltinZXCCompressorV2 final : public CompressorBase {
     int64_t outlen;
     if (rc != ZXC_OK) {
       outlen = rc;
-    } else if (uncompressed_data.size() <= ZXC_BLOCK_SIZE_MAX) {
+    } else if (uncompressed_data.size() <= kZxcMaxBlockSize) {
       // Only grow, to avoid re-allocating the working buffers
       int64_t needed_block_size =
-          static_cast<int64_t>(ZxcBlockSizeFor(uncompressed_data.size()));
+          lossless_cast<int64_t>(ZxcBlockSizeFor(uncompressed_data.size()));
       if (current_block_size < needed_block_size) {
         rc = zxc_cctx_set_param(cctx, ZXC_C_BLOCK_SIZE, needed_block_size);
       }
@@ -1526,7 +1551,8 @@ class BuiltinZXCCompressorV2 final : public CompressorBase {
                                         alg_max_output_size);
     } else {
       // Too large for one block: ZXC frame
-      rc = zxc_cctx_set_param(cctx, ZXC_C_BLOCK_SIZE, ZXC_BLOCK_SIZE_MAX);
+      rc = zxc_cctx_set_param(cctx, ZXC_C_BLOCK_SIZE,
+                              lossless_cast<int64_t>(kZxcMaxBlockSize));
       outlen = rc != ZXC_OK
                    ? rc
                    : zxc_compress_cctx(cctx, uncompressed_data.data(),
@@ -1539,7 +1565,7 @@ class BuiltinZXCCompressorV2 final : public CompressorBase {
     }
     if (outlen > 0) {
       // Compression kept/successful
-      assert(static_cast<uint64_t>(outlen) <= alg_max_output_size);
+      assert(lossless_cast<uint64_t>(outlen) <= alg_max_output_size);
       *compressed_output_size = static_cast<size_t>(outlen) + header_size;
       *out_compression_type = kZXC;
       return Status::OK();
@@ -1569,15 +1595,16 @@ class BuiltinZXCCompressorV2 final : public CompressorBase {
       if (predef->dict_data.empty()) {
         return nullptr;
       }
-      const void* content;
-      size_t content_size;
-      if (zxc_dict_load(predef->dict_data.data(), predef->dict_data.size(),
-                        &content, &content_size, /*huf_out=*/nullptr,
-                        /*dict_id_out=*/nullptr) != ZXC_OK) {
-        assert(false);
-        return nullptr;
+      if (LooksLikeZxcDict(predef->dict_data)) {
+        // Checked by the constructor
+        serialized_dict = std::move(predef->dict_data);
+      } else {
+        serialized_dict = ZXC_DictionaryFromRaw(predef->dict_data);
+        if (serialized_dict.empty()) {
+          // Not loadable: CompressBlock() reports the error
+          serialized_dict = std::move(predef->dict_data);
+        }
       }
-      serialized_dict = std::move(predef->dict_data);
     } else if (auto* samples = std::get_if<DictSamples>(&dict_config)) {
       assert(samples->Verify());
       if (samples->empty()) {
@@ -1872,7 +1899,7 @@ struct ZxcDctxEntry {
       zxc_free_dctx(dctx);
       return nullptr;
     }
-    auto* e = new ZxcDctxEntry;
+    ZxcDctxEntry* e = new ZxcDctxEntry;
     e->dctx = dctx;
     return e;
   }
@@ -1885,46 +1912,63 @@ struct ZxcDctxEntry {
 };
 
 // Per-core cache of ZXC decompression contexts (the read path has no
-// WorkingArea). One context per core slot.
+// WorkingArea). Each core slot holds up to kWays contexts, and a dictionary
+// maps to one of them by its gen, so reads alternating between a few
+// dictionaries do not re-attach one on every block. A cached context is sized
+// for the largest block it decoded (<= kZxcMaxBlockSize).
 class ZxcDctxCache {
  public:
   static ZxcDctxCache& Instance() {
+    // Constructed before Env::Default() (see InitZxcDctxCacheSingleton()), so
+    // destroyed after its background threads are joined
     static ZxcDctxCache instance;
     return instance;
   }
 
   // Returns nullptr on allocation failure
-  ZxcDctxEntry* Acquire(size_t* core_idx) {
-    auto p = slots_.AccessElementAndIndex();
-    *core_idx = p.second;
-    ZxcDctxEntry* e =
-        p.first->entry.exchange(nullptr, std::memory_order_acquire);
+  ZxcDctxEntry* Acquire(uint64_t dict_gen, size_t* slot_idx) {
+    std::pair<Slot*, size_t> p = slots_.AccessElementAndIndex();
+    *slot_idx = p.second;
+    ZxcDctxEntry* e = p.first->ways[dict_gen % kWays].exchange(
+        nullptr, std::memory_order_acquire);
     return e != nullptr ? e : ZxcDctxEntry::New();
   }
 
-  void Release(ZxcDctxEntry* e, size_t core_idx) {
+  void Release(ZxcDctxEntry* e, size_t slot_idx) {
+    std::atomic<ZxcDctxEntry*>& way =
+        slots_.AccessAtCore(slot_idx)->ways[e->dict_gen % kWays];
     ZxcDctxEntry* expected = nullptr;
-    if (!slots_.AccessAtCore(core_idx)->entry.compare_exchange_strong(
-            expected, e, std::memory_order_release,
-            std::memory_order_relaxed)) {
+    if (!way.compare_exchange_strong(expected, e, std::memory_order_release,
+                                     std::memory_order_relaxed)) {
       ZxcDctxEntry::Delete(e);
     }
   }
 
  private:
+  static constexpr size_t kWays = 4;
   struct alignas(CACHE_LINE_SIZE) Slot {
-    std::atomic<ZxcDctxEntry*> entry{nullptr};
-    ~Slot() { ZxcDctxEntry::Delete(entry.load(std::memory_order_relaxed)); }
+    std::atomic<ZxcDctxEntry*> ways[kWays] = {};
+    ~Slot() {
+      for (std::atomic<ZxcDctxEntry*>& way : ways) {
+        ZxcDctxEntry::Delete(way.load(std::memory_order_relaxed));
+      }
+    }
   };
   CoreLocalArray<Slot> slots_;
 };
 
 class ZxcDctxLease {
  public:
-  ZxcDctxLease() : entry_(ZxcDctxCache::Instance().Acquire(&core_idx_)) {}
+  explicit ZxcDctxLease(uint64_t dict_gen)
+      : entry_(ZxcDctxCache::Instance().Acquire(dict_gen, &slot_idx_)) {}
   ~ZxcDctxLease() {
-    if (entry_ != nullptr) {
-      ZxcDctxCache::Instance().Release(entry_, core_idx_);
+    if (entry_ == nullptr) {
+      return;
+    }
+    if (cache_on_release_) {
+      ZxcDctxCache::Instance().Release(entry_, slot_idx_);
+    } else {
+      ZxcDctxEntry::Delete(entry_);
     }
   }
   ZxcDctxLease(const ZxcDctxLease&) = delete;
@@ -1932,9 +1976,13 @@ class ZxcDctxLease {
 
   ZxcDctxEntry* get() const { return entry_; }
 
+  // Frees the context instead of caching it
+  void DiscardOnRelease() { cache_on_release_ = false; }
+
  private:
-  size_t core_idx_ = 0;
+  size_t slot_idx_ = 0;
   ZxcDctxEntry* const entry_;
+  bool cache_on_release_ = true;
 };
 #else
 struct ZxcDecompressDict {};
@@ -1958,12 +2006,12 @@ Status ZXC_DecompressBlock(const Decompressor::Args& args,
                             "Invalid ZXC decompression dictionary");
   }
 
-  ZxcDctxLease lease;
+  const uint64_t dict_gen = dict != nullptr ? dict->gen : 0;
+  ZxcDctxLease lease(dict_gen);
   ZxcDctxEntry* e = lease.get();
   if (e == nullptr) {
     return Status::MemoryLimit("Failed to create ZXC decompression context");
   }
-  const uint64_t dict_gen = dict != nullptr ? dict->gen : 0;
   if (e->dict_gen != dict_gen) {
     int rc = dict != nullptr ? zxc_dctx_set_dict(e->dctx, dict->content,
                                                  dict->content_size, dict->huf)
@@ -1976,18 +2024,20 @@ Status ZXC_DecompressBlock(const Decompressor::Args& args,
   }
 
   int64_t result;
-  if (uncompressed_size <= ZXC_BLOCK_SIZE_MAX) {
+  if (uncompressed_size <= kZxcMaxBlockSize) {
     result =
         zxc_decompress_block_safe(e->dctx, compressed.data(), compressed.size(),
                                   uncompressed_output, uncompressed_size);
   } else {
+    // Rare: do not keep frame-sized buffers in the cache
+    lease.DiscardOnRelease();
     result = zxc_decompress_dctx(e->dctx, compressed.data(), compressed.size(),
                                  uncompressed_output, uncompressed_size);
   }
   if (result < 0) {
     return ZxcErrorToStatus(result, "Error decompressing ZXC data");
   }
-  if (static_cast<uint64_t>(result) != uncompressed_size) {
+  if (lossless_cast<uint64_t>(result) != uncompressed_size) {
     return Status::Corruption("Size mismatch decompressing ZXC data");
   }
   return Status::OK();
@@ -2147,11 +2197,6 @@ class BuiltinDecompressorV2WithDict : public BuiltinDecompressorV2 {
 };
 
 #ifdef ZXC
-bool LooksLikeZxcDict(const Slice& dict) {
-  return dict.size() >= ZXC_DICT_HEADER_SIZE &&
-         DecodeFixed32(dict.data()) == ZXC_DICT_MAGIC;
-}
-
 // Parses a ZXC dictionary once; errors are reported on ZXC blocks only.
 class BuiltinDecompressorV2WithZxcDict final
     : public BuiltinDecompressorV2WithDict {
@@ -2253,11 +2298,16 @@ class BuiltinDecompressorV2OptimizeZstdWithDict final
         dict_(dict),
         ddict_(ZSTD_createDDict_byReference(dict.data(), dict.size())) {
     assert(ddict_ != nullptr);
-  }
 #else
         dict_(dict) {
-  }
 #endif  // ROCKSDB_ZSTD_DDICT
+#ifdef ZXC
+    // For files mixing ZSTD and ZXC blocks
+    if (LooksLikeZxcDict(dict_)) {
+      zxc_dict_.Parse(dict_);
+    }
+#endif  // ZXC
+  }
 
   // No copying allowed
   BuiltinDecompressorV2OptimizeZstdWithDict(
@@ -2302,9 +2352,7 @@ class BuiltinDecompressorV2OptimizeZstdWithDict final
     } else {
 #ifdef ZXC
       if (args.compression_type == kZXC && LooksLikeZxcDict(dict_)) {
-        // Rare (ZSTD and ZXC in one file): parses the dictionary each time
-        return BuiltinDecompressorV2WithZxcDict(dict_).DecompressBlock(
-            args, uncompressed_output);
+        return ZXC_DecompressBlock(args, &zxc_dict_, uncompressed_output);
       }
 #endif  // ZXC
       return BuiltinDecompressorV2WithDict(dict_).DecompressBlock(
@@ -2317,6 +2365,9 @@ class BuiltinDecompressorV2OptimizeZstdWithDict final
 #ifdef ROCKSDB_ZSTD_DDICT
   ZSTD_DDict* const ddict_;
 #endif  // ROCKSDB_ZSTD_DDICT
+#ifdef ZXC
+  ZxcDecompressDict zxc_dict_;
+#endif  // ZXC
 };
 
 Status BuiltinDecompressorV2OptimizeZstd::MaybeCloneForDict(
@@ -2386,7 +2437,7 @@ class BuiltinCompressionManagerV2 final : public CompressionManager {
       case kZSTD:
         return std::make_unique<BuiltinZSTDCompressorV2>(opts);
       case kZXC:
-        return std::make_unique<BuiltinZXCCompressorV2>(opts);
+        return std::make_unique<BuiltinZXCCompressorV2>(opts, std::string{});
     }
   }
 
@@ -2461,6 +2512,12 @@ BuiltinSnappyCompressorV2::GetOptimizedDecompressor() const {
 }
 
 }  // namespace
+
+void InitZxcDctxCacheSingleton() {
+#ifdef ZXC
+  ZxcDctxCache::Instance();
+#endif  // ZXC
+}
 
 Status CompressionManager::CreateFromString(
     const ConfigOptions& config_options, const std::string& value,

@@ -97,7 +97,10 @@ CompressionContextCache* CompressionContextCache::Instance() {
   return &instance;
 }
 
-void CompressionContextCache::InitSingleton() { Instance(); }
+void CompressionContextCache::InitSingleton() {
+  Instance();
+  InitZxcDctxCacheSingleton();
+}
 
 ZSTDUncompressCachedData
 CompressionContextCache::GetCachedZSTDUncompressData() {

@@ -226,6 +226,39 @@ else ()
   message(STATUS "ZSTD library is disabled")
 endif ()
 
+# ================================================== ZXC ==================================================
+#
+# Edit these 4 lines to define paths to ZXC (static library)
+#
+set(ZXC_HOME $ENV{THIRDPARTY_HOME}/ZXC.Library)
+set(ZXC_INCLUDE ${ZXC_HOME}/include)
+set(ZXC_LIB_DEBUG ${ZXC_HOME}/lib/debug/zxc.lib)
+set(ZXC_LIB_RELEASE ${ZXC_HOME}/lib/release/zxc.lib)
+
+if (WITH_ZXC)
+  message(STATUS "ZXC library is enabled")
+
+  if(DEFINED ENV{ZXC_INCLUDE})
+    set(ZXC_INCLUDE $ENV{ZXC_INCLUDE})
+  endif()
+
+  if(DEFINED ENV{ZXC_LIB_DEBUG})
+    set(ZXC_LIB_DEBUG $ENV{ZXC_LIB_DEBUG})
+  endif()
+
+  if(DEFINED ENV{ZXC_LIB_RELEASE})
+    set(ZXC_LIB_RELEASE $ENV{ZXC_LIB_RELEASE})
+  endif()
+
+  set(ZXC_LIBS debug ${ZXC_LIB_DEBUG} optimized ${ZXC_LIB_RELEASE})
+
+  add_definitions(-DZXC -DZXC_STATIC_DEFINE)
+  include_directories(${ZXC_INCLUDE})
+  set (THIRDPARTY_LIBS ${THIRDPARTY_LIBS} ${ZXC_LIBS})
+else ()
+  message(STATUS "ZXC library is disabled")
+endif ()
+
 #
 # Edit these 4 lines to define paths to Jemalloc
 #
