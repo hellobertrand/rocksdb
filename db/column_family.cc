@@ -140,6 +140,30 @@ Status CheckCompressionSupportedWithManager(
   return Status::OK();
 }
 
+namespace {
+// True if `compression_opts` applies to ZXC and uncompressed levels only,
+// with at least one ZXC level
+bool CompressionOptsOnlyForZXC(const ColumnFamilyOptions& cf_options) {
+  std::vector<CompressionType> types = cf_options.compression_per_level;
+  if (types.empty()) {
+    types.push_back(cf_options.compression);
+  }
+  if (cf_options.bottommost_compression != kDisableCompressionOption &&
+      !cf_options.bottommost_compression_opts.enabled) {
+    types.push_back(cf_options.bottommost_compression);
+  }
+  bool any_zxc = false;
+  for (CompressionType type : types) {
+    if (type == kZXC) {
+      any_zxc = true;
+    } else if (type != kNoCompression) {
+      return false;
+    }
+  }
+  return any_zxc;
+}
+}  // anonymous namespace
+
 Status CheckCompressionSupported(const ColumnFamilyOptions& cf_options) {
   if (!cf_options.compression_per_level.empty()) {
     for (size_t level = 0; level < cf_options.compression_per_level.size();
@@ -159,7 +183,9 @@ Status CheckCompressionSupported(const ColumnFamilyOptions& cf_options) {
     }
   }
   if (cf_options.compression_opts.zstd_max_train_bytes > 0) {
-    if (cf_options.compression_opts.use_zstd_dict_trainer) {
+    if (CompressionOptsOnlyForZXC(cf_options)) {
+      // ZXC trains its own dictionaries
+    } else if (cf_options.compression_opts.use_zstd_dict_trainer) {
       if (!ZSTD_TrainDictionarySupported()) {
         return Status::InvalidArgument(
             "zstd dictionary trainer cannot be used because ZSTD 1.1.3+ "

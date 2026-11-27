@@ -480,6 +480,10 @@ inline bool ZSTD_Supported() {
 #endif
 }
 
+// Constructs the ZXC decompression context cache. Called before
+// Env::Default() is constructed, so the cache outlives it.
+void InitZxcDctxCacheSingleton();
+
 inline bool ZXC_Supported() {
 #ifdef ZXC
   // NB: version >= 1.0.0 is enforced in compression.cc
