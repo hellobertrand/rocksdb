@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
@@ -108,6 +109,9 @@ TEST_F(DBCompressionTest, PresetCompressionDict) {
   if (ZSTD_Supported()) {
     compression_types.push_back(kZSTD);
   }
+  if (ZXC_Supported()) {
+    compression_types.push_back(kZXC);
+  }
 
   enum DictionaryTypes : int {
     kWithoutDict,
@@ -142,8 +146,9 @@ TEST_F(DBCompressionTest, PresetCompressionDict) {
           options.compression_opts.zstd_max_train_bytes = 0;
           break;
         case kWithZSTDfinalizeDict:
-          if (compression_type != kZSTD ||
-              !ZSTD_FinalizeDictionarySupported()) {
+          if (compression_type != kZXC &&
+              (compression_type != kZSTD ||
+               !ZSTD_FinalizeDictionarySupported())) {
             continue;
           }
           options.compression_opts.max_dict_bytes = kBlockSizeBytes;
@@ -151,7 +156,8 @@ TEST_F(DBCompressionTest, PresetCompressionDict) {
           options.compression_opts.use_zstd_dict_trainer = false;
           break;
         case kWithZSTDTrainedDict:
-          if (compression_type != kZSTD || !ZSTD_TrainDictionarySupported()) {
+          if (compression_type != kZXC &&
+              (compression_type != kZSTD || !ZSTD_TrainDictionarySupported())) {
             continue;
           }
           options.compression_opts.max_dict_bytes = kBlockSizeBytes;
@@ -572,6 +578,18 @@ class PresetCompressionDictTest
         bottommost_(std::get<1>(GetParam())) {}
 
  protected:
+  // ZSTD charges its digested dictionary; `.zxd` adds 144 bytes
+  size_t MaxDictCacheCharge(size_t block_len) const {
+    switch (compression_type_) {
+      case kZSTD:
+        return 10 * block_len;
+      case kZXC:
+        return 2 * block_len + 256;
+      default:
+        return 2 * block_len;
+    }
+  }
+
   const CompressionType compression_type_;
   const bool bottommost_;
 };
@@ -638,7 +656,7 @@ TEST_P(PresetCompressionDictTest, Flush) {
     // overheads in that case.
     ASSERT_LE(
         TestGetTickerCount(options, BLOCK_CACHE_COMPRESSION_DICT_BYTES_INSERT),
-        (compression_type_ == kZSTD ? 10 : 2) * kBlockLen);
+        MaxDictCacheCharge(kBlockLen));
   }
 }
 
@@ -714,7 +732,7 @@ TEST_P(PresetCompressionDictTest, CompactNonBottommost) {
     // overheads in that case.
     ASSERT_LE(
         TestGetTickerCount(options, BLOCK_CACHE_COMPRESSION_DICT_BYTES_INSERT),
-        (compression_type_ == kZSTD ? 10 : 2) * kBlockLen);
+        MaxDictCacheCharge(kBlockLen));
   }
 }
 
@@ -774,7 +792,7 @@ TEST_P(PresetCompressionDictTest, CompactBottommost) {
   // overheads in that case.
   ASSERT_LE(
       TestGetTickerCount(options, BLOCK_CACHE_COMPRESSION_DICT_BYTES_INSERT),
-      (compression_type_ == kZSTD ? 10 : 2) * kBlockLen);
+      MaxDictCacheCharge(kBlockLen));
 }
 
 class CompactionCompressionListener : public EventListener {
@@ -3044,6 +3062,429 @@ TEST_F(DBCompressionTest, ZSTDLevelZeroMapsToMinusOne) {
   round_trip(out_level0);
   round_trip(out_level_minus1);
   round_trip(out_level3);
+}
+
+class ZXCCompressionTest : public testing::Test {
+ protected:
+  static constexpr size_t kZxcMaxBlockSize = size_t{2} << 20;
+  static constexpr size_t kZxcMaxDictContent = (size_t{1} << 16) - 1;
+  static constexpr uint32_t kZxcDictMagic = 0x9CB0D1C7U;
+
+  void SetUp() override {
+    mgr_ = GetBuiltinV2CompressionManager();
+    if (!mgr_->SupportsCompressionType(kZXC)) {
+      ROCKSDB_GTEST_SKIP("ZXC not supported");
+    }
+  }
+
+  static CompressionOptions LevelOpts(int level) {
+    CompressionOptions opts;
+    opts.level = level;
+    return opts;
+  }
+
+  static std::string CompressibleData(Random* rnd, size_t len) {
+    static const std::vector<std::string> kWords = {
+        "rocks",     "db",    "zxc",     "compaction", "level",   "block",
+        "{\"key\":", "\"v\"", "1234567", "flush",      "memtable"};
+    std::string s;
+    s.reserve(len + 16);
+    while (s.size() < len) {
+      s.append(kWords[rnd->Uniform(static_cast<int>(kWords.size()))]);
+      if (rnd->OneIn(8)) {
+        s.append(rnd->RandomString(3));
+      }
+    }
+    s.resize(len);
+    return s;
+  }
+
+  static CompressionType Compress(Compressor& compressor, const Slice& input,
+                                  std::string* out,
+                                  Compressor::ManagedWorkingArea* wa = nullptr,
+                                  size_t max_output = SIZE_MAX) {
+    out->resize(std::min(max_output, input.size() + input.size() / 8 + 1024));
+    size_t out_size = out->size();
+    CompressionType type = kNoCompression;
+    Status s =
+        compressor.CompressBlock(input, out->data(), &out_size, &type, wa);
+    EXPECT_OK(s);
+    out->resize(type == kNoCompression ? 0 : out_size);
+    return type;
+  }
+
+  static Status Decompress(Decompressor& decompressor, const Slice& compressed,
+                           std::string* out) {
+    Decompressor::Args args;
+    args.compression_type = kZXC;
+    args.compressed_data = compressed;
+    Status s = decompressor.ExtractUncompressedSize(args);
+    if (!s.ok()) {
+      return s;
+    }
+    out->assign(args.uncompressed_size, '\0');
+    return decompressor.DecompressBlock(args, out->data());
+  }
+
+  void AssertRoundTrip(Decompressor& decompressor,
+                       const std::string& compressed,
+                       const std::string& expected) {
+    std::string out;
+    ASSERT_OK(Decompress(decompressor, compressed, &out));
+    ASSERT_EQ(out, expected);
+  }
+
+  static Compressor::DictSamples MakeSamples(Random* rnd, size_t count,
+                                             size_t len) {
+    Compressor::DictSamples samples;
+    for (size_t i = 0; i < count; ++i) {
+      samples.sample_data.append(CompressibleData(rnd, len));
+      samples.sample_lens.push_back(len);
+    }
+    return samples;
+  }
+
+  static std::unique_ptr<Compressor> MakeDictCompressor(
+      Compressor& base, Compressor::DictSamples&& samples) {
+    return base.MaybeCloneSpecialized(CacheEntryRole::kDataBlock,
+                                      std::move(samples));
+  }
+
+  std::shared_ptr<CompressionManager> mgr_;
+};
+
+TEST_F(ZXCCompressionTest, RoundTripSizesAndLevels) {
+  uint32_t seed = static_cast<uint32_t>(std::time(nullptr));
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random rnd(seed);
+  auto general = mgr_->GetDecompressor();
+  const CompressionType kTypes[] = {kZXC};
+  auto for_types = mgr_->GetDecompressorForTypes(kTypes, kTypes + 1);
+  ASSERT_NE(for_types, nullptr);
+
+  for (size_t len : {size_t{1}, size_t{7}, size_t{100}, size_t{4095},
+                     size_t{4097}, size_t{65536}, kZxcMaxBlockSize,
+                     kZxcMaxBlockSize + 1, 5 * kZxcMaxBlockSize / 2}) {
+    SCOPED_TRACE("len=" + std::to_string(len));
+    std::string input = CompressibleData(&rnd, len);
+    bool large = len > 100000;
+    for (int level : {CompressionOptions::kDefaultCompressionLevel, 1, 3, 7}) {
+      if (large && level == 7) {
+        continue;
+      }
+      SCOPED_TRACE("level=" + std::to_string(level));
+      auto compressor = mgr_->GetCompressor(LevelOpts(level), kZXC);
+      ASSERT_NE(compressor, nullptr);
+      ASSERT_EQ(compressor->GetPreferredCompressionType(), kZXC);
+      ASSERT_STREQ(compressor->Name(), "BuiltinZXCCompressorV2");
+
+      std::string out_no_wa;
+      CompressionType type = Compress(*compressor, input, &out_no_wa);
+      if (len < 16 && type == kNoCompression) {
+        continue;
+      }
+      ASSERT_EQ(type, kZXC);
+      auto wa = compressor->ObtainWorkingArea();
+      ASSERT_NE(wa.get(), nullptr);
+      for (int rep = 0; rep < 2; ++rep) {
+        std::string out_wa;
+        ASSERT_EQ(Compress(*compressor, input, &out_wa, &wa), kZXC);
+        ASSERT_EQ(out_wa, out_no_wa);
+      }
+      AssertRoundTrip(*general, out_no_wa, input);
+      AssertRoundTrip(*for_types, out_no_wa, input);
+    }
+  }
+}
+
+TEST_F(ZXCCompressionTest, LevelMapping) {
+  Random rnd(301);
+  std::string input = CompressibleData(&rnd, 64 << 10);
+  auto compress_at = [&](int level) {
+    auto compressor = mgr_->GetCompressor(LevelOpts(level), kZXC);
+    std::string out;
+    EXPECT_EQ(Compress(*compressor, input, &out), kZXC);
+    return out;
+  };
+  ASSERT_EQ(compress_at(CompressionOptions::kDefaultCompressionLevel),
+            compress_at(3));
+  ASSERT_EQ(compress_at(0), compress_at(1));
+  ASSERT_EQ(compress_at(-100), compress_at(1));
+  ASSERT_EQ(compress_at(100), compress_at(7));
+  ASSERT_LT(compress_at(7).size(), compress_at(1).size());
+}
+
+TEST_F(ZXCCompressionTest, RejectsIncompressibleAndRespectsOutputLimit) {
+  Random rnd(301);
+  auto compressor = mgr_->GetCompressor(CompressionOptions{}, kZXC);
+  std::string random_data = rnd.RandomString(16 << 10);
+  std::string out;
+  ASSERT_EQ(Compress(*compressor, random_data, &out, /*wa=*/nullptr,
+                     /*max_output=*/random_data.size()),
+            kNoCompression);
+  std::string large_random = rnd.RandomString(kZxcMaxBlockSize + 4096);
+  ASSERT_EQ(Compress(*compressor, large_random, &out, /*wa=*/nullptr,
+                     /*max_output=*/large_random.size()),
+            kNoCompression);
+  std::string data = CompressibleData(&rnd, 16 << 10);
+  std::string full;
+  ASSERT_EQ(Compress(*compressor, data, &full), kZXC);
+  ASSERT_EQ(Compress(*compressor, data, &out, /*wa=*/nullptr,
+                     /*max_output=*/full.size() - 1),
+            kNoCompression);
+  ASSERT_EQ(Compress(*compressor, data, &out, /*wa=*/nullptr,
+                     /*max_output=*/full.size()),
+            kZXC);
+  ASSERT_EQ(out, full);
+}
+
+TEST_F(ZXCCompressionTest, LegacyForceCompression) {
+  Random rnd(301);
+  auto compressor = mgr_->GetCompressor(CompressionOptions{}, kZXC);
+  auto decompressor = mgr_->GetDecompressor();
+  for (size_t len :
+       {size_t{0}, size_t{1}, size_t{1000}, kZxcMaxBlockSize + 7}) {
+    SCOPED_TRACE("len=" + std::to_string(len));
+    std::string input = rnd.RandomString(static_cast<int>(len));
+    GrowableBuffer compressed;
+    ASSERT_OK(LegacyForceBuiltinCompression(
+        *compressor, /*working_area=*/nullptr, input, &compressed));
+    AssertRoundTrip(*decompressor,
+                    std::string(compressed.data(), compressed.size()), input);
+  }
+}
+
+TEST_F(ZXCCompressionTest, CorruptData) {
+  Random rnd(301);
+  auto compressor = mgr_->GetCompressor(CompressionOptions{}, kZXC);
+  auto decompressor = mgr_->GetDecompressor();
+  std::string out;
+  for (size_t len : {size_t{4096}, kZxcMaxBlockSize + 1}) {
+    SCOPED_TRACE("len=" + std::to_string(len));
+    std::string input = CompressibleData(&rnd, len);
+    std::string compressed;
+    ASSERT_EQ(Compress(*compressor, input, &compressed), kZXC);
+    for (size_t cut : {size_t{1}, size_t{4}, compressed.size() / 2}) {
+      Status s =
+          Decompress(*decompressor,
+                     Slice(compressed.data(), compressed.size() - cut), &out);
+      ASSERT_FALSE(s.ok()) << "cut=" << cut;
+    }
+  }
+  std::string bad;
+  PutVarint32(&bad, 0);
+  bad.append("junk");
+  ASSERT_EQ(Decompress(*decompressor, bad, &out).code(),
+            Status::Code::kCorruption);
+  bad.clear();
+  PutVarint32(&bad, 100);
+  ASSERT_EQ(Decompress(*decompressor, bad, &out).code(),
+            Status::Code::kCorruption);
+  std::string input = CompressibleData(&rnd, 4096);
+  std::string compressed;
+  ASSERT_EQ(Compress(*compressor, input, &compressed), kZXC);
+  Slice payload = compressed;
+  uint32_t size = 0;
+  ASSERT_TRUE(GetVarint32(&payload, &size));
+  ASSERT_EQ(size, 4096U);
+  bad.clear();
+  PutVarint32(&bad, 4000);
+  bad.append(payload.data(), payload.size());
+  ASSERT_EQ(Decompress(*decompressor, bad, &out).code(),
+            Status::Code::kCorruption);
+}
+
+TEST_F(ZXCCompressionTest, DictGuidance) {
+  using DictSampling = Compressor::DictSampling;
+  using DictDisabled = Compressor::DictDisabled;
+  CompressionOptions opts;
+  auto guidance = [&]() {
+    return mgr_->GetCompressor(opts, kZXC)
+        ->GetDictGuidance(CacheEntryRole::kDataBlock);
+  };
+  ASSERT_TRUE(std::holds_alternative<DictDisabled>(guidance()));
+
+  opts.max_dict_bytes = 16 << 10;
+  auto g = guidance();
+  ASSERT_TRUE(std::holds_alternative<DictSampling>(g));
+  ASSERT_EQ(std::get<DictSampling>(g).max_sample_bytes, size_t{16} << 10);
+
+  opts.max_dict_bytes = 1 << 20;
+  g = guidance();
+  ASSERT_EQ(std::get<DictSampling>(g).max_sample_bytes, kZxcMaxDictContent);
+
+  opts.zstd_max_train_bytes = 1 << 20;
+  g = guidance();
+  ASSERT_EQ(std::get<DictSampling>(g).max_sample_bytes, size_t{1} << 20);
+}
+
+TEST_F(ZXCCompressionTest, Dictionary) {
+  uint32_t seed = static_cast<uint32_t>(std::time(nullptr));
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random rnd(seed);
+  auto base_decompressor = mgr_->GetDecompressor();
+
+  struct DictMode {
+    const char* name;
+    uint32_t max_dict_bytes;
+    uint32_t zstd_max_train_bytes;
+    bool use_zstd_dict_trainer;
+  };
+  const DictMode kModes[] = {
+      {"raw", 16 << 10, 0, true},
+      {"raw_capped", 1 << 20, 0, true},
+      {"trained", 16 << 10, 256 << 10, true},
+      {"recent_samples", 16 << 10, 256 << 10, false},
+  };
+  for (const DictMode& mode : kModes) {
+    for (int level : {3, 7}) {
+      SCOPED_TRACE(std::string("mode=") + mode.name +
+                   " level=" + std::to_string(level));
+      CompressionOptions opts = LevelOpts(level);
+      opts.max_dict_bytes = mode.max_dict_bytes;
+      opts.zstd_max_train_bytes = mode.zstd_max_train_bytes;
+      opts.use_zstd_dict_trainer = mode.use_zstd_dict_trainer;
+      auto compressor = mgr_->GetCompressor(opts, kZXC);
+      ASSERT_TRUE(compressor->GetSerializedDict().empty());
+
+      auto guidance = std::get<Compressor::DictSampling>(
+          compressor->GetDictGuidance(CacheEntryRole::kDataBlock));
+      const size_t kSampleLen = 1024;
+      auto dict_compressor = MakeDictCompressor(
+          *compressor, MakeSamples(&rnd, guidance.max_sample_bytes / kSampleLen,
+                                   kSampleLen));
+      ASSERT_NE(dict_compressor, nullptr);
+      ASSERT_EQ(dict_compressor->GetPreferredCompressionType(), kZXC);
+
+      // `.zxd`: 16-byte header, content, 128-byte Huffman table
+      Slice dict = dict_compressor->GetSerializedDict();
+      ASSERT_GT(dict.size(), size_t{16 + 128});
+      ASSERT_EQ(DecodeFixed32(dict.data()), kZxcDictMagic);
+      ASSERT_LE(dict.size() - 16 - 128,
+                std::min(size_t{mode.max_dict_bytes}, kZxcMaxDictContent));
+      ASSERT_EQ(dict_compressor->Clone()->GetSerializedDict(), dict);
+
+      std::unique_ptr<Decompressor> dict_decompressor;
+      ASSERT_OK(base_decompressor->MaybeCloneForDict(dict, &dict_decompressor));
+      ASSERT_EQ(dict_decompressor->GetSerializedDict(), dict);
+
+      size_t total_with_dict = 0;
+      size_t total_without_dict = 0;
+      auto wa = dict_compressor->ObtainWorkingArea();
+      for (int i = 0; i < 20; ++i) {
+        std::string input = CompressibleData(&rnd, 1000 + rnd.Uniform(4000));
+        std::string with_dict;
+        std::string without_dict;
+        ASSERT_EQ(Compress(*dict_compressor, input, &with_dict, &wa), kZXC);
+        ASSERT_EQ(Compress(*compressor, input, &without_dict), kZXC);
+        total_with_dict += with_dict.size();
+        total_without_dict += without_dict.size();
+        AssertRoundTrip(*dict_decompressor, with_dict, input);
+        AssertRoundTrip(*base_decompressor, without_dict, input);
+        AssertRoundTrip(*dict_decompressor, with_dict, input);
+      }
+      ASSERT_LT(total_with_dict, total_without_dict);
+
+      std::string large = CompressibleData(&rnd, kZxcMaxBlockSize + 100);
+      std::string large_compressed;
+      ASSERT_EQ(Compress(*dict_compressor, large, &large_compressed, &wa),
+                kZXC);
+      AssertRoundTrip(*dict_decompressor, large_compressed, large);
+    }
+  }
+}
+
+TEST_F(ZXCCompressionTest, BadDictionary) {
+  Random rnd(301);
+  CompressionOptions opts;
+  opts.max_dict_bytes = 8 << 10;
+  auto compressor = mgr_->GetCompressor(opts, kZXC);
+  auto dict_compressor =
+      MakeDictCompressor(*compressor, MakeSamples(&rnd, 8, 1024));
+  ASSERT_NE(dict_compressor, nullptr);
+  std::string input = CompressibleData(&rnd, 4096);
+  std::string compressed;
+  ASSERT_EQ(Compress(*dict_compressor, input, &compressed), kZXC);
+  auto base_decompressor = mgr_->GetDecompressor();
+  std::string out;
+
+  std::string raw_dict = rnd.RandomString(4096);
+  std::unique_ptr<Decompressor> d;
+  ASSERT_OK(base_decompressor->MaybeCloneForDict(raw_dict, &d));
+  ASSERT_EQ(Decompress(*d, compressed, &out).code(), Status::Code::kCorruption);
+
+  std::string corrupt_dict = dict_compressor->GetSerializedDict().ToString();
+  corrupt_dict[corrupt_dict.size() / 2] ^= 0x55;
+  ASSERT_OK(base_decompressor->MaybeCloneForDict(corrupt_dict, &d));
+  ASSERT_EQ(Decompress(*d, compressed, &out).code(), Status::Code::kCorruption);
+
+  std::string good_dict = dict_compressor->GetSerializedDict().ToString();
+  auto predef = compressor->MaybeCloneSpecialized(
+      CacheEntryRole::kDataBlock, Compressor::DictPreDefined{good_dict});
+  ASSERT_NE(predef, nullptr);
+  ASSERT_EQ(predef->GetSerializedDict(), good_dict);
+  ASSERT_EQ(compressor->MaybeCloneSpecialized(CacheEntryRole::kDataBlock,
+                                              Compressor::DictDisabled{}),
+            nullptr);
+}
+
+TEST_F(ZXCCompressionTest, ConcurrentDecompressionWithDictionaries) {
+  Random rnd(301);
+  CompressionOptions opts;
+  opts.max_dict_bytes = 8 << 10;
+  auto compressor = mgr_->GetCompressor(opts, kZXC);
+  auto base_decompressor = mgr_->GetDecompressor();
+
+  constexpr int kNumDicts = 3;
+  struct Case {
+    std::unique_ptr<Compressor> compressor;
+    std::unique_ptr<Decompressor> decompressor;
+    std::vector<std::string> inputs;
+    std::vector<std::string> compressed;
+  };
+  std::vector<Case> cases(kNumDicts + 1);
+  for (int c = 0; c <= kNumDicts; ++c) {
+    Case& kase = cases[c];
+    if (c < kNumDicts) {
+      kase.compressor =
+          MakeDictCompressor(*compressor, MakeSamples(&rnd, 8, 1024));
+      ASSERT_NE(kase.compressor, nullptr);
+      ASSERT_OK(base_decompressor->MaybeCloneForDict(
+          kase.compressor->GetSerializedDict(), &kase.decompressor));
+    } else {
+      kase.compressor = compressor->Clone();
+    }
+    for (int i = 0; i < 8; ++i) {
+      kase.inputs.push_back(CompressibleData(&rnd, 500 + rnd.Uniform(8000)));
+      kase.compressed.emplace_back();
+      ASSERT_EQ(Compress(*kase.compressor, kase.inputs.back(),
+                         &kase.compressed.back()),
+                kZXC);
+    }
+  }
+
+  std::atomic<int> failures{0};
+  std::vector<port::Thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&, t]() {
+      Random trnd(1000 + t);
+      std::string out;
+      for (int iter = 0; iter < 2000; ++iter) {
+        Case& kase = cases[trnd.Uniform(kNumDicts + 1)];
+        size_t i = trnd.Uniform(static_cast<int>(kase.inputs.size()));
+        Decompressor& d =
+            kase.decompressor ? *kase.decompressor : *base_decompressor;
+        Status s = Decompress(d, kase.compressed[i], &out);
+        if (!s.ok() || out != kase.inputs[i]) {
+          failures.fetch_add(1);
+        }
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  ASSERT_EQ(failures.load(), 0);
 }
 
 TEST_F(DBCompressionTest, ConfiguredCompressionTypeRecordedInProperties) {
