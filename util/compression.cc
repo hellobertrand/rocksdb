@@ -37,8 +37,8 @@
 
 #ifdef ZXC
 #include <zxc.h>
-#if !defined(ZXC_VERSION_NUMBER) || ZXC_VERSION_NUMBER < 10000
-#error "ZXC support requires version >= 1.0.0 (libzxc)"
+#if !defined(ZXC_VERSION_NUMBER) || ZXC_VERSION_NUMBER < 10100
+#error "ZXC support requires version >= 1.1.0 (libzxc)"
 #endif  // ZXC_VERSION_NUMBER
 #endif  // ZXC
 

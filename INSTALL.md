@@ -40,7 +40,7 @@ most processors made since roughly 2013.
       data compression.
   - [zstandard](http://www.zstd.net) - Fast real-time compression
       algorithm.
-  - [zxc](https://github.com/hellobertrand/zxc) (>= 1.0.0) - fast
+  - [zxc](https://github.com/hellobertrand/zxc) (>= 1.1.0) - fast
       decompression.
 
 * All our tools depend on:
