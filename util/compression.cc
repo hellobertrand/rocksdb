@@ -1478,6 +1478,9 @@ class BuiltinZXCCompressorV2 final : public CompressorBase {
         zxc_cctx_set_param(cctx, ZXC_C_BLOCK_SIZE, ZXC_BLOCK_SIZE_MIN) !=
             ZXC_OK ||
         zxc_cctx_set_param(cctx, ZXC_C_CHECKSUM, 0) != ZXC_OK ||
+        // The densest levels are slow: trade a little size for speed
+        zxc_cctx_set_param(cctx, ZXC_C_FAVOR_ENCODE_SPEED,
+                           level_ >= ZXC_LEVEL_DENSITY ? 1 : 0) != ZXC_OK ||
         (dict_content_ != nullptr &&
          zxc_cctx_set_dict(cctx, dict_content_, dict_content_size_,
                            dict_huf_) != ZXC_OK)) {

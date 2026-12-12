@@ -3175,8 +3175,9 @@ TEST_F(ZXCCompressionTest, RoundTripSizesAndLevels) {
     SCOPED_TRACE("len=" + std::to_string(len));
     std::string input = CompressibleData(&rnd, len);
     bool large = len > 100000;
-    for (int level : {CompressionOptions::kDefaultCompressionLevel, 1, 3, 7}) {
-      if (large && level == 7) {
+    for (int level :
+         {CompressionOptions::kDefaultCompressionLevel, 1, 3, 6, 7}) {
+      if (large && level >= 6) {
         continue;
       }
       SCOPED_TRACE("level=" + std::to_string(level));

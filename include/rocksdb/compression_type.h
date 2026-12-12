@@ -215,6 +215,7 @@ struct CompressionOptions {
   // kDefaultCompressionLevel to request that.)
   //
   // For ZXC, `level` ranges from 1 to 7 (clamped); the default maps to 3.
+  // Levels 6 and 7 use ZXC's faster, slightly less dense encoding mode.
   int level = kDefaultCompressionLevel;
 
   // zlib only: strategy parameter. See https://www.zlib.net/manual.html
